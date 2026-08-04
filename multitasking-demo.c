@@ -1,87 +1,149 @@
 /* multitasking-demo.c
- * OpenGL demo of GNOME Control Center Multitasking panel.
- * - Cards: 2 overlapping rects (shadow/bg + content), SVG texture mapped
- * - glScissor + glClear for row backgrounds
- * - glDrawArraysInstanced for switches & radio dots
+ * All rendering via glDrawArraysInstanced — no glDrawArrays, no glClear.
  */
 
 #include <gtk/gtk.h>
 #include <epoxy/gl.h>
-#include <librsvg/rsvg.h>
-#include <cairo.h>
 
-/* ---- Row layout ---- */
+/* ---- Row types ---- */
 typedef enum { ROW_HEADER, ROW_CARD, ROW_RADIO, ROW_SPIN } RowType;
 
 typedef struct {
     float x, y, w, h, r, g, b;
     int   type, toggle;
-    GLuint tex;  /* texture for CARD rows */
 } Row;
 
 #define MAX_ROWS 32
 static Row rows[MAX_ROWS];
 static int  num_rows;
 
+/* ---- Instance types (for instanced card drawing) ---- */
+#define INST_OUTER  0  /* shadow rectangle */
+#define INST_INNER  1  /* content rectangle */
+
 /* ---- Shaders ---- */
-/* Texture shader for cards */
-static const char *vs_tex =
+static const char *vs_rect =
     "#version 330 core\n"
     "layout(location=0) in vec2  aPos;\n"
-    "layout(location=1) in vec2  aUV;\n"
+    "layout(location=1) in vec2  iOffset;\n"
+    "layout(location=2) in vec2  iSize;\n"
+    "layout(location=3) in vec3  iColor;\n"
+    "layout(location=4) in float iType;\n"  /* INST_OUTER / INST_INNER */
+    "layout(location=5) in float iToggle;\n"
     "uniform mat4 uProj;\n"
-    "out vec2 vUV;\n"
+    "flat out vec3  vColor;\n"
+    "flat out float vType;\n"
+    "flat out float vToggle;\n"
     "void main() {\n"
-    "  gl_Position = uProj * vec4(aPos, 0.0, 1.0);\n"
-    "  vUV = aUV;\n"
+    "  gl_Position = uProj * vec4(aPos * iSize + iOffset, 0.0, 1.0);\n"
+    "  vColor  = iColor;\n"
+    "  vType   = iType;\n"
+    "  vToggle = iToggle;\n"
     "}\n";
 
-static const char *fs_tex =
+static const char *fs_rect =
     "#version 330 core\n"
-    "in vec2 vUV;\n"
-    "uniform sampler2D uTex;\n"
-    "uniform vec3 uColor;\n"
+    "flat in vec3  vColor;\n"
+    "flat in float vType;\n"
+    "flat in float vToggle;\n"
     "out vec4 FragColor;\n"
     "void main() {\n"
-    "  vec4 texel = texture(uTex, vUV);\n"
-    "  FragColor = vec4(mix(uColor, texel.rgb, texel.a), 1.0);\n"
+    "  FragColor = vec4(vColor, 1.0);\n"
     "}\n";
 
-/* Instanced shader for switches & dots */
-static const char *vs_inst =
+static const char *vs_switch =
     "#version 330 core\n"
     "layout(location=0) in vec2  aPos;\n"
     "layout(location=1) in vec3  iColor;\n"
     "layout(location=2) in float iToggle;\n"
     "layout(location=3) in vec2  iOffset;\n"
+    "layout(location=4) in vec2  iSize;\n"
     "uniform mat4 uProj;\n"
     "flat out vec3  vColor;\n"
     "flat out float vToggle;\n"
+    "flat out vec2  vPos;\n"
+    "flat out vec2  vSize;\n"
+    "void main() {\n"
+    "  gl_Position = uProj * vec4(aPos * iSize + iOffset, 0.0, 1.0);\n"
+    "  vColor  = iColor;\n"
+    "  vToggle = iToggle;\n"
+    "  vPos    = iOffset;\n"
+    "  vSize   = iSize;\n"
+    "}\n";
+
+static const char *fs_switch =
+    "#version 330 core\n"
+    "flat in vec3  vColor;\n"
+    "flat in float vToggle;\n"
+    "flat in vec2  vPos;\n"
+    "flat in vec2  vSize;\n"
+    "out vec4 FragColor;\n"
+    "void main() {\n"
+    "  vec3 bg   = vec3(0.30);\n"
+    "  vec3 knob = vec3(1.0);\n"
+    "  vec3 on   = vColor;\n"
+    "  /* Toggle barrel */\n"
+    "  float barrel = step(2.0, gl_FragCoord.x - vPos.x)\n"
+    "              * step(gl_FragCoord.x - vPos.x, vSize.x - 2.0)\n"
+    "              * step(4.0, gl_FragCoord.y - vPos.y)\n"
+    "              * step(gl_FragCoord.y - vPos.y, vSize.y - 4.0);\n"
+    "  /* Knob position */  \n"
+    "  float knob_x = mix(vPos.x + 6.0, vPos.x + vSize.x - 18.0, vToggle);\n"
+    "  /* UI coords: gl_FragCoord origin bottom-left, need to flip...\n"
+    "     use abs distance from knob center */\n"
+    "  float dist = length(vec2(gl_FragCoord.x - knob_x,\n"
+    "                      gl_FragCoord.y - vPos.y - vSize.y * 0.5));\n"
+    "  float k = step(dist, 9.0);\n"
+    "  vec3 col = mix(bg, on, barrel * vToggle);\n"
+    "  col = mix(col, knob, k);\n"
+    "  FragColor = vec4(col, 1.0);\n"
+    "}\n";
+
+static const char *vs_dot =
+    "#version 330 core\n"
+    "layout(location=0) in vec2  aPos;\n"
+    "layout(location=1) in vec3  iColor;\n"
+    "layout(location=2) in float iToggle;\n"
+    "layout(location=3) in vec2  iOffset;\n"
+    "layout(location=4) in vec2  iSize;\n"
+    "uniform mat4 uProj;\n"
+    "flat out vec3  vColor;\n"
+    "flat out float vToggle;\n"
+    "flat out vec2  vCenter;\n"
+    "flat out float vRadius;\n"
     "void main() {\n"
     "  gl_Position = uProj * vec4(aPos + iOffset, 0.0, 1.0);\n"
     "  vColor  = iColor;\n"
     "  vToggle = iToggle;\n"
+    "  vCenter = iOffset;\n"
+    "  vRadius = iSize.x * 0.5;\n"
     "}\n";
 
-static const char *fs_inst =
+static const char *fs_dot =
     "#version 330 core\n"
     "flat in vec3  vColor;\n"
     "flat in float vToggle;\n"
+    "flat in vec2  vCenter;\n"
+    "flat in float vRadius;\n"
     "out vec4 FragColor;\n"
     "void main() {\n"
-    "  vec3 c = vColor;\n"
-    "  if (vToggle < 0.0) FragColor = vec4(c, 1.0);\n"
-    "  else FragColor = vec4(mix(vec3(0.30), c, vToggle), 1.0);\n"
+    "  float d = length(gl_FragCoord.xy - vCenter);\n"
+    "  float circle = 1.0 - smoothstep(vRadius - 1.0, vRadius + 1.0, d);\n"
+    "  vec3 fill = mix(vec3(0.42), vColor, vToggle);\n"
+    "  vec3 col = mix(vec3(0.18), fill, circle);\n"
+    "  /* Outermost ring */\n"
+    "  float ring = smoothstep(vRadius - 3.0, vRadius - 1.0, d)\n"
+    "             * (1.0 - smoothstep(vRadius, vRadius + 1.0, d));\n"
+    "  col = mix(col, mix(vec3(0.42), vColor, vToggle), ring * 0.5);\n"
+    "  FragColor = vec4(col, 1.0);\n"
     "}\n";
 
-static GLuint prog_tex, prog_inst;
+static GLuint prog_rect, prog_switch, prog_dot;
 
-/* VAOs for instanced draws */
-static GLuint vao_switches, vbo_sw_inst; static int sw_count;
-static GLuint vao_dots,    vbo_dot_inst; static int dot_count;
-
-/* Card quad VAO for texture rendering */
-static GLuint vao_card, vbo_card;
+/* ---- VAOs for instanced draws ---- */
+static GLuint vao_rect,    vbo_rect_inst;  static int rect_count;
+static GLuint vao_switch,  vbo_sw_inst;    static int sw_count;
+static GLuint vao_dot,     vbo_dot_inst;   static int dot_count;
 
 static GLuint compile(GLenum t, const char *s)
 {
@@ -91,223 +153,163 @@ static GLuint compile(GLenum t, const char *s)
     return sh;
 }
 
-/* ---- Load SVG → GL texture ---- */
-static GLuint load_svg_texture(const char *path, int width, int height)
-{
-    GError *err = NULL;
-    RsvgHandle *handle = rsvg_handle_new_from_file(path, &err);
-    if (!handle) return 0;
-
-    cairo_surface_t *surface = cairo_image_surface_create(
-        CAIRO_FORMAT_ARGB32, width, height);
-    cairo_t *cr = cairo_create(surface);
-
-    RsvgRectangle viewport = {0, 0, width, height};
-    rsvg_handle_render_document(handle, cr, &viewport, &err);
-    cairo_destroy(cr);
-
-    unsigned char *data = cairo_image_surface_get_data(surface);
-    int stride = cairo_image_surface_get_stride(surface);
-
-    GLuint tex;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
-                 GL_BGRA, GL_UNSIGNED_BYTE, data);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    cairo_surface_destroy(surface);
-    g_object_unref(handle);
-    return tex;
-}
-
 /* ---- Build layout ---- */
 static void add_header(float y, float r, float g, float b)
-{
-    rows[num_rows++] = (Row){6, y, 628, 32, r, g, b, ROW_HEADER, 0, 0};
-}
-static void add_card(float y, float r, float g, float b, int on, GLuint tex)
-{
-    rows[num_rows++] = (Row){6, y, 628, 50, r, g, b, ROW_CARD, on, tex};
-}
+    { rows[num_rows++] = (Row){6, y, 628, 32, r, g, b, ROW_HEADER, 0}; }
+static void add_card(float y, float r, float g, float b, int on)
+    { rows[num_rows++] = (Row){6, y, 628, 50, r, g, b, ROW_CARD, on}; }
 static void add_radio(float y, float r, float g, float b, int sel)
-{
-    rows[num_rows++] = (Row){6, y, 628, 48, r, g, b, ROW_RADIO, sel, 0};
-}
+    { rows[num_rows++] = (Row){6, y, 628, 48, r, g, b, ROW_RADIO, sel}; }
 static void add_spin(float y)
-{
-    rows[num_rows++] = (Row){6, y, 628, 48, 0.5, 0.5, 0.5, ROW_SPIN, 0, 0};
-}
+    { rows[num_rows++] = (Row){6, y, 628, 48, 0.5,0.5,0.5, ROW_SPIN, 0}; }
 
 static void layout(void)
 {
     num_rows = 0; float y = 4;
-
-    /* Load SVG textures */
-    GLuint tex_hot   = load_svg_texture("assets/hot-corner.svg", 48, 48);
-    GLuint tex_resize= load_svg_texture("assets/active-screen-edges.svg", 48, 48);
-    GLuint tex_pri   = load_svg_texture("assets/workspaces-primary-display.svg", 48, 48);
-    GLuint tex_span  = load_svg_texture("assets/workspaces-span-displays.svg", 48, 48);
-
-    /* Screen Edges */
-    add_header(y, 0.6, 0.6, 0.6); y += 36;
-    add_card(y,   0.3, 0.7, 0.9, 1, tex_hot);    y += 52;
-    add_card(y,   0.5, 0.5, 0.9, 0, tex_resize);  y += 52;
-
-    /* Workspaces */
-    y += 12; add_header(y, 0.6, 0.6, 0.6); y += 36;
-    add_radio(y, 0.4, 0.7, 0.9, 1); y += 50;
-    add_radio(y, 0.4, 0.7, 0.9, 0); y += 50;
+    add_header(y, 0.6,0.6,0.6); y += 36;
+    add_card(y,   0.3,0.7,0.9, 1); y += 52;
+    add_card(y,   0.5,0.5,0.9, 0); y += 52;
+    y += 12; add_header(y, 0.6,0.6,0.6); y += 36;
+    add_radio(y, 0.4,0.7,0.9, 1); y += 50;
+    add_radio(y, 0.4,0.7,0.9, 0); y += 50;
     add_spin(y);                     y += 50;
-
-    /* Multi-Monitor */
-    y += 12; add_header(y, 0.6, 0.6, 0.6); y += 36;
-    add_card(y,   0.9, 0.7, 0.3, 1, tex_pri);   y += 52;
-    add_card(y,   0.6, 0.9, 0.4, 0, tex_span);  y += 52;
-
-    /* App Switching */
-    y += 12; add_header(y, 0.6, 0.6, 0.6); y += 36;
-    add_radio(y, 0.4, 0.7, 0.9, 1); y += 50;
-    add_radio(y, 0.4, 0.7, 0.9, 0);
-}
-
-/* ---- scissor helper ---- */
-static void scissor_row(int vp_h, Row *r, float pad)
-{
-    GLint sx = (GLint)(r->x + pad);
-    GLint sy = vp_h - (GLint)(r->y + r->h - pad);
-    GLint sw = (GLint)(r->w - 2*pad);
-    GLint sh = (GLint)(r->h - 2*pad);
-    if (sw < 1) sw = 1; if (sh < 1) sh = 1;
-    glScissor(sx, sy, sw, sh);
-}
-
-/* ---- Draw a textured card: outer rect + inner rect with SVG ---- */
-static void draw_card(int vp_h, Row *r, float proj[16])
-{
-    float px = r->x, py = r->y, pw = r->w, ph = r->h;
-    float margin = 19.0f;
-
-    glUseProgram(prog_tex);
-    glUniformMatrix4fv(glGetUniformLocation(prog_tex, "uProj"), 1, GL_FALSE, proj);
-
-    /* Outer rectangle (shadow/background) — 19px larger on each side */
-    float ox = px - margin, oy = py - margin;
-    float ow = pw + 2*margin, oh = ph + 2*margin;
-    float outer[] = {
-        ox,oy,  0,1,   ox+ow,oy,  1,1,   ox,oy+oh,  0,0,
-        ox+ow,oy,  1,1,   ox+ow,oy+oh,  1,0,   ox,oy+oh,  0,0,
-    };
-
-    GLuint vao, vbo;
-    glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo);
-    glBindVertexArray(vao); glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(outer), outer, GL_STATIC_DRAW);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), (void*)0);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), (void*)(2*sizeof(float)));
-    glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
-    glUniform3f(glGetUniformLocation(prog_tex, "uColor"), 0.09f, 0.09f, 0.09f);
-    glBindTexture(GL_TEXTURE_2D, 0);  /* no texture, solid color */
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-
-    /* Inner rectangle (card content) with SVG texture */
-    float inner[] = {
-        px,py,  0,0,   px+pw,py,  1,0,   px,py+ph,  0,1,
-        px+pw,py,  1,0,   px+pw,py+ph,  1,1,   px,py+ph,  0,1,
-    };
-    glBufferData(GL_ARRAY_BUFFER, sizeof(inner), inner, GL_STATIC_DRAW);
-    glUniform3f(glGetUniformLocation(prog_tex, "uColor"), r->r, r->g, r->b);
-    glBindTexture(GL_TEXTURE_2D, r->tex);  /* SVG texture */
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-
-    glDeleteVertexArrays(1, &vao); glDeleteBuffers(1, &vbo);
+    y += 12; add_header(y, 0.6,0.6,0.6); y += 36;
+    add_card(y,   0.9,0.7,0.3, 1); y += 52;
+    add_card(y,   0.6,0.9,0.4, 0); y += 52;
+    y += 12; add_header(y, 0.6,0.6,0.6); y += 36;
+    add_radio(y, 0.4,0.7,0.9, 1); y += 50;
+    add_radio(y, 0.4,0.7,0.9, 0);
 }
 
 /* ---- Upload instanced GPU data ---- */
 static void upload_gpu(void)
 {
-    /* Switches: per-card instances */
-    float sw_quad[] = { 0,0, 48,0, 0,24,  48,0, 48,24, 0,24 };
-    float sw_inst[MAX_ROWS * 6];
+    /* Card rects: each card → 1 outer shadow + 1 inner content */
+    float quad[] = { 0,0, 1,0, 0,1,  1,0, 1,1, 0,1 };
+    float rect_inst[MAX_ROWS * 2 * 10];
+    rect_count = 0;
+    float M = 19.0f; /* margin for outer rect */
+    for (int i = 0; i < num_rows; i++) {
+        Row *r = &rows[i];
+        if (r->type != ROW_CARD) continue;
+        /* Outer rect: expanded by M on all sides */
+        int j = rect_count * 10;
+        rect_inst[j+0]=r->x-M; rect_inst[j+1]=r->y-M;
+        rect_inst[j+2]=r->w+2*M; rect_inst[j+3]=r->h+2*M;
+        rect_inst[j+4]=0.09f; rect_inst[j+5]=0.09f; rect_inst[j+6]=0.09f;
+        rect_inst[j+7]=INST_OUTER; rect_inst[j+8]=0; rect_inst[j+9]=0;
+        rect_count++;
+        /* Inner rect: same size as row, accent color */
+        j = rect_count * 10;
+        rect_inst[j+0]=r->x; rect_inst[j+1]=r->y;
+        rect_inst[j+2]=r->w; rect_inst[j+3]=r->h;
+        rect_inst[j+4]=r->r; rect_inst[j+5]=r->g; rect_inst[j+6]=r->b;
+        rect_inst[j+7]=INST_INNER; rect_inst[j+8]=0; rect_inst[j+9]=0;
+        rect_count++;
+    }
+    glGenVertexArrays(1, &vao_rect);
+    GLuint vbo_q; glGenBuffers(1, &vbo_q);
+    glGenBuffers(1, &vbo_rect_inst);
+    glBindVertexArray(vao_rect);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_q);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribDivisor(0, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_rect_inst);
+    glBufferData(GL_ARRAY_BUFFER, rect_count*10*sizeof(float), rect_inst, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)0);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(2*sizeof(float)));
+    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(4*sizeof(float)));
+    glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(7*sizeof(float)));
+    glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(8*sizeof(float)));
+    glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3); glEnableVertexAttribArray(4); glEnableVertexAttribArray(5);
+    for (int a = 1; a <= 5; a++) glVertexAttribDivisor(a, 1);
+
+    /* Switches */
+    float sw_quad[] = { 0,0, 1,0, 0,1,  1,0, 1,1, 0,1 };
+    float sw_inst[MAX_ROWS * 12];
     sw_count = 0;
     for (int i = 0; i < num_rows; i++) {
         Row *r = &rows[i];
-        if (r->type == ROW_CARD) {
-            int j = sw_count * 6;
-            sw_inst[j+0]=r->r; sw_inst[j+1]=r->g; sw_inst[j+2]=r->b;
-            sw_inst[j+3]=(float)r->toggle;
-            sw_inst[j+4]=r->x+r->w-60; sw_inst[j+5]=r->y+(r->h-24)/2;
-            sw_count++;
-        }
+        if (r->type != ROW_CARD) continue;
+        int j = sw_count * 12;
+        sw_inst[j+0]=r->r; sw_inst[j+1]=r->g; sw_inst[j+2]=r->b;
+        sw_inst[j+3]=(float)r->toggle;
+        sw_inst[j+4]=r->x+r->w-60; sw_inst[j+5]=r->y+(r->h-24)/2;
+        sw_inst[j+6]=48; sw_inst[j+7]=24;
+        sw_inst[j+8]=0; sw_inst[j+9]=0; sw_inst[j+10]=0; sw_inst[j+11]=0;
+        sw_count++;
     }
-    glGenVertexArrays(1, &vao_switches);
-    GLuint vbo; glGenBuffers(1, &vbo); glGenBuffers(1, &vbo_sw_inst);
-    glBindVertexArray(vao_switches);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glGenVertexArrays(1, &vao_switch);
+    GLuint vsq; glGenBuffers(1, &vsq);
+    glGenBuffers(1, &vbo_sw_inst);
+    glBindVertexArray(vao_switch);
+    glBindBuffer(GL_ARRAY_BUFFER, vsq);
     glBufferData(GL_ARRAY_BUFFER, sizeof(sw_quad), sw_quad, GL_STATIC_DRAW);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
     glEnableVertexAttribArray(0); glVertexAttribDivisor(0, 0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_sw_inst);
-    glBufferData(GL_ARRAY_BUFFER, sw_count*6*sizeof(float), sw_inst, GL_STATIC_DRAW);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6*sizeof(float), (void*)0);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 6*sizeof(float), (void*)(3*sizeof(float)));
-    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 6*sizeof(float), (void*)(4*sizeof(float)));
+    glBufferData(GL_ARRAY_BUFFER, sw_count*12*sizeof(float), sw_inst, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 12*sizeof(float), (void*)0);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 12*sizeof(float), (void*)(3*sizeof(float)));
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 12*sizeof(float), (void*)(4*sizeof(float)));
+    glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, 12*sizeof(float), (void*)(6*sizeof(float)));
     glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-    glEnableVertexAttribArray(3);
-    glVertexAttribDivisor(1,1); glVertexAttribDivisor(2,1); glVertexAttribDivisor(3,1);
+    glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
+    for (int a = 1; a <= 4; a++) glVertexAttribDivisor(a, 1);
 
-    /* Radio dots: per-radio instances */
-    float dot_quad[] = { -8,-8, 8,-8, -8,8,  8,-8, 8,8, -8,8 };
-    float dot_inst[MAX_ROWS * 8];
+    /* Radio dots */
+    float dot_quad[] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    float dot_inst[MAX_ROWS * 10];
     dot_count = 0;
     for (int i = 0; i < num_rows; i++) {
         Row *r = &rows[i];
-        if (r->type == ROW_RADIO) {
-            int j = dot_count * 8;
-            dot_inst[j+0]=r->r; dot_inst[j+1]=r->g; dot_inst[j+2]=r->b;
-            dot_inst[j+3]=r->toggle ? 1.0f : 0.0f;
-            dot_inst[j+4]=r->x+18; dot_inst[j+5]=r->y+r->h/2;
-            dot_count++;
-        }
+        if (r->type != ROW_RADIO) continue;
+        int j = dot_count * 10;
+        dot_inst[j+0]=r->r; dot_inst[j+1]=r->g; dot_inst[j+2]=r->b;
+        dot_inst[j+3]=(float)r->toggle;
+        dot_inst[j+4]=r->x+18; dot_inst[j+5]=r->y+r->h/2;
+        dot_inst[j+6]=20; dot_inst[j+7]=20; /* size */
+        dot_inst[j+8]=0; dot_inst[j+9]=0;
+        dot_count++;
     }
-    glGenVertexArrays(1, &vao_dots);
-    GLuint vbo2; glGenBuffers(1, &vbo2); glGenBuffers(1, &vbo_dot_inst);
-    glBindVertexArray(vao_dots);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo2);
+    glGenVertexArrays(1, &vao_dot);
+    GLuint vdq; glGenBuffers(1, &vdq);
+    glGenBuffers(1, &vbo_dot_inst);
+    glBindVertexArray(vao_dot);
+    glBindBuffer(GL_ARRAY_BUFFER, vdq);
     glBufferData(GL_ARRAY_BUFFER, sizeof(dot_quad), dot_quad, GL_STATIC_DRAW);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
     glEnableVertexAttribArray(0); glVertexAttribDivisor(0, 0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_dot_inst);
-    glBufferData(GL_ARRAY_BUFFER, dot_count*8*sizeof(float), dot_inst, GL_STATIC_DRAW);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)0);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)(3*sizeof(float)));
-    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 8*sizeof(float), (void*)(4*sizeof(float)));
+    glBufferData(GL_ARRAY_BUFFER, dot_count*10*sizeof(float), dot_inst, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)0);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(3*sizeof(float)));
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(4*sizeof(float)));
+    glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, 10*sizeof(float), (void*)(6*sizeof(float)));
     glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
-    glEnableVertexAttribArray(3);
-    glVertexAttribDivisor(1,1); glVertexAttribDivisor(2,1); glVertexAttribDivisor(3,1);
+    glEnableVertexAttribArray(3); glEnableVertexAttribArray(4);
+    for (int a = 1; a <= 4; a++) glVertexAttribDivisor(a, 1);
 }
 
 /* ---- GL callbacks ---- */
 static void realize_cb(GtkGLArea *a, gpointer d)
 {
     (void)d; gtk_gl_area_make_current(a);
-
-    prog_tex = glCreateProgram();
-    GLuint vs = compile(GL_VERTEX_SHADER, vs_tex);
-    GLuint fs = compile(GL_FRAGMENT_SHADER, fs_tex);
-    glAttachShader(prog_tex, vs); glAttachShader(prog_tex, fs);
-    glLinkProgram(prog_tex);
-    glDeleteShader(vs); glDeleteShader(fs);
-
-    prog_inst = glCreateProgram();
-    vs = compile(GL_VERTEX_SHADER, vs_inst);
-    fs = compile(GL_FRAGMENT_SHADER, fs_inst);
-    glAttachShader(prog_inst, vs); glAttachShader(prog_inst, fs);
-    glLinkProgram(prog_inst);
-    glDeleteShader(vs); glDeleteShader(fs);
+    GLuint link(GLuint *prog, const char *vs, const char *fs) {
+        *prog = glCreateProgram();
+        GLuint v = compile(GL_VERTEX_SHADER, vs);
+        GLuint f = compile(GL_FRAGMENT_SHADER, fs);
+        glAttachShader(*prog, v); glAttachShader(*prog, f);
+        glLinkProgram(*prog);
+        glDeleteShader(v); glDeleteShader(f);
+        return *prog;
+    };
+    link(&prog_rect, vs_rect, fs_rect);
+    link(&prog_switch, vs_switch, fs_switch);
+    link(&prog_dot, vs_dot, fs_dot);
 }
 
 static gboolean render_cb(GtkGLArea *area, GdkGLContext *ctx, gpointer d)
@@ -320,55 +322,29 @@ static gboolean render_cb(GtkGLArea *area, GdkGLContext *ctx, gpointer d)
     if (vp_w < 10) vp_w = 640; if (vp_h < 10) vp_h = 700;
 
     glViewport(0, 0, vp_w, vp_h);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glEnable(GL_SCISSOR_TEST);
-
-    /* 1. Full background */
-    glScissor(0, 0, vp_w, vp_h);
     glClearColor(0.12f, 0.12f, 0.12f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    /* 2. Non-card rows: scissored clears */
-    for (int i = 0; i < num_rows; i++) {
-        Row *r = &rows[i];
-        if (r->type == ROW_CARD) continue; /* drawn later with texture */
-        switch (r->type) {
-        case ROW_HEADER: break;
-        case ROW_RADIO:
-            scissor_row(vp_h, r, 2);
-            glClearColor(0.18f, 0.18f, 0.18f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            break;
-        case ROW_SPIN:
-            scissor_row(vp_h, r, 2);
-            glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            break;
-        default: break;
-        }
-    }
-    glDisable(GL_SCISSOR_TEST);
-
-    /* 3. Projection */
     float proj[16] = {0};
     proj[0] = 2.0f/vp_w; proj[5] = -2.0f/vp_h;
     proj[10] = -1.0f; proj[12] = -1.0f; proj[13] = 1.0f; proj[15] = 1.0f;
 
-    /* 4. Draw card rows: 2 overlapping rects + SVG texture */
-    for (int i = 0; i < num_rows; i++) {
-        if (rows[i].type == ROW_CARD)
-            draw_card(vp_h, &rows[i], proj);
-    }
+    /* --- 1. Card rects (outer + inner) --- */
+    glUseProgram(prog_rect);
+    glUniformMatrix4fv(glGetUniformLocation(prog_rect, "uProj"), 1, GL_FALSE, proj);
+    glBindVertexArray(vao_rect);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 6, rect_count);
 
-    /* 5. Draw switches (glDrawArraysInstanced) */
-    glUseProgram(prog_inst);
-    glUniformMatrix4fv(glGetUniformLocation(prog_inst, "uProj"), 1, GL_FALSE, proj);
-    glBindVertexArray(vao_switches);
+    /* --- 2. Switches --- */
+    glUseProgram(prog_switch);
+    glUniformMatrix4fv(glGetUniformLocation(prog_switch, "uProj"), 1, GL_FALSE, proj);
+    glBindVertexArray(vao_switch);
     glDrawArraysInstanced(GL_TRIANGLES, 0, 6, sw_count);
 
-    /* 6. Draw radio dots (glDrawArraysInstanced) */
-    glBindVertexArray(vao_dots);
+    /* --- 3. Radio dots --- */
+    glUseProgram(prog_dot);
+    glUniformMatrix4fv(glGetUniformLocation(prog_dot, "uProj"), 1, GL_FALSE, proj);
+    glBindVertexArray(vao_dot);
     glDrawArraysInstanced(GL_TRIANGLES, 0, 6, dot_count);
 
     return TRUE;
