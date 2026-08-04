@@ -1,7 +1,7 @@
 # Build: make
-# Deps: sudo apt install libgtk-4-dev libepoxy-dev
-CFLAGS  = $(shell pkg-config --cflags gtk4 epoxy) -O2
-LDFLAGS = $(shell pkg-config --libs   gtk4 epoxy) -lGL -lm
+# Deps: sudo apt install libgtk-4-dev libepoxy-dev librsvg2-dev
+CFLAGS  = $(shell pkg-config --cflags gtk4 epoxy librsvg-2.0) -O2
+LDFLAGS = $(shell pkg-config --libs   gtk4 epoxy librsvg-2.0) -lGL -lm
 
 all: multitasking-demo
 
